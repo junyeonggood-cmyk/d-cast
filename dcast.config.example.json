@@ -1,0 +1,13 @@
+{
+  "hubToken": "123456789:REPLACE-WITH-YOUR-BOT-TOKEN",
+  "lead": "duet",
+  "maxHops": 4,
+  "timeoutSec": 150,
+  "agents": {
+    "muse": { "enabled": false },
+    "chatgpt": { "role": "Copywriting, ideas, second opinion", "aliases": "gpt,chatgpt" },
+    "duet": { "channel": "d-cast" },
+    "myapp": { "pkg": "com.example.assistant", "role": "Your own assistant app" }
+  },
+  "custom": ["myapp"]
+}
