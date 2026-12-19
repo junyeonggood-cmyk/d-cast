@@ -70,6 +70,9 @@ public class MainActivity extends Activity {
     invertOnPress(button);
     button.setOnClickListener(v -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
     pStatus.addView(button, lp(dp(16)));
+    TextView botToken = ghost("봇 토큰 입력");
+    botToken.setOnClickListener(v -> editToken());
+    pStatus.addView(botToken, lp(dp(10)));
 
     // ── 사용량
     LinearLayout pUsage = page();
@@ -236,6 +239,39 @@ public class MainActivity extends Activity {
   }
 
   // ---------- 설정 ----------
+
+  /** 텔레그램 봇 토큰(hubToken) 입력: 저장하고 받기를 바로 다시 시작한다 */
+  private void editToken() {
+    final RelayService s = RelayService.I;
+    if (s == null) {
+      android.widget.Toast.makeText(this, "중계를 시작하는 중이에요. 잠시 뒤 다시 눌러 주세요.", android.widget.Toast.LENGTH_SHORT).show();
+      return;
+    }
+    LinearLayout box = new LinearLayout(this);
+    box.setOrientation(LinearLayout.VERTICAL);
+    box.setPadding(dp(20), dp(8), dp(20), 0);
+    final android.widget.EditText input = field(box, "봇 토큰 (@BotFather 에게 받은 값)", s.cfg.hubToken());
+    input.setSingleLine(true);
+    final android.app.AlertDialog dlg = new android.app.AlertDialog.Builder(this)
+        .setTitle("봇 토큰 입력")
+        .setMessage("텔레그램 @BotFather 에게 받은 봇 토큰을 붙여 넣으세요. 저장하면 텔레그램 연결을 다시 시작합니다.")
+        .setView(box)
+        .setNegativeButton("취소", null)
+        .setPositiveButton("저장", null)
+        .create();
+    dlg.show();
+    dlg.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+      String tok = input.getText().toString().trim();
+      if (tok.matches(".*\\s.*")) {
+        android.widget.Toast.makeText(this, "토큰에 공백이 있어요. 다시 확인해 주세요.", android.widget.Toast.LENGTH_SHORT).show();
+        return;
+      }
+      s.setHubToken(tok);
+      dlg.dismiss();
+      android.widget.Toast.makeText(this, tok.isEmpty() ? "봇 토큰을 지웠어요." : "봇 토큰을 저장했어요.", android.widget.Toast.LENGTH_SHORT).show();
+      refresh();
+    });
+  }
 
   /** 비서 한 명 설정: 이름·역할·부르는 이름, 켜기/끄기, 리더 지정, 연결 해제(직접 연결한 앱만) */
   private void edit(String id) {

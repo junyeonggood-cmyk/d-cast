@@ -80,6 +80,8 @@ public class RelayService extends Service {
   }
   volatile String driving = "";
   private Thread poller;
+  /** 받기 스레드 세대. 토큰을 다시 설정하면 올려서 옛 스레드가 결과를 버리고 끝나게 한다 */
+  private volatile int pollGen;
 
   static void start(Context c) {
     c.startForegroundService(new Intent(c, RelayService.class));
@@ -120,23 +122,39 @@ public class RelayService extends Service {
   // ---------- 텔레그램 받기 ----------
 
   synchronized void restartPoller() {
+    final int gen = ++pollGen;
     if (poller != null) poller.interrupt();
+    poller = null;
     if (cfg.hubToken().isEmpty()) { Log.i(TAG, "hubToken 없음: 텔레그램 대기 안 함"); return; }
-    poller = new Thread(this::pollLoop, "tg-poll");
+    poller = new Thread(() -> pollLoop(gen), "tg-poll");
     poller.start();
+  }
+
+  /** 화면에서 봇 토큰을 저장할 때: 설정에 기록하고 받기를 곧바로 다시 시작한다. */
+  synchronized void setHubToken(String token) {
+    String t = token == null ? "" : token.trim();
+    boolean changed = !t.equals(cfg.hubToken());
+    cfg.put("hubToken", t);
+    if (changed) {
+      cfg.put("offset", 0L); // 다른 봇이면 옛 update_id를 넘기지 않는다
+      tgOkAt = 0;
+      tgFail = false;
+    }
+    restartPoller();
   }
 
   /** 마지막으로 텔레그램 받기가 성공한 때(첫 화면 상태 표시용) */
   volatile long tgOkAt;
   volatile boolean tgFail;
 
-  private void pollLoop() {
+  private void pollLoop(int gen) {
     long offset = cfg.json.optLong("offset", 0);
-    while (!Thread.currentThread().isInterrupted()) {
+    while (gen == pollGen && !Thread.currentThread().isInterrupted()) {
       try {
         JSONArray us = Telegram.updates(cfg.hubToken(), offset);
+        if (gen != pollGen) return; // 토큰이 바뀌었으면 옛 응답은 버린다
         tgOkAt = System.currentTimeMillis(); tgFail = false;
-        for (int i = 0; i < us.length(); i++) {
+        for (int i = 0; i < us.length() && gen == pollGen; i++) {
           JSONObject u = us.getJSONObject(i);
           offset = u.getLong("update_id") + 1;
           JSONObject m = u.optJSONObject("message");
@@ -145,9 +163,10 @@ public class RelayService extends Service {
           cfg.put("offset", offset);
         }
       } catch (Exception e) {
+        if (gen != pollGen) return;
         Log.w(TAG, "poll: " + e.getMessage());
         tgFail = true;
-        SystemClock.sleep(5000);
+        for (int i = 0; i < 50 && gen == pollGen && !Thread.currentThread().isInterrupted(); i++) SystemClock.sleep(100); // 5초, 토큰 재설정이면 바로 종료
       }
     }
   }
