@@ -76,6 +76,7 @@ Korean aliases (`@듀엣`, `@퍼플렉시티`, …) work too. You can rename, re
 | `/stats` | Today's requests, success/failure, response time per assistant |
 | `/full perplexity` | Full text of that assistant's last answer |
 | `/status`, `/off muse`, `/on muse`, `/lead grok` | Status, switch an assistant off/on, change the lead |
+| `/stop` | Stop immediately: clears queued/waiting tasks, stops answer polling, and returns the phone to the Home screen |
 
 PC helpers: `bash dcast.sh ask "@grok today's news"` (test without Telegram), `bash dcast.sh check`, `bash dcast.sh stats`, `bash dcast.sh log`.
 

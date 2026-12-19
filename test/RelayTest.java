@@ -171,6 +171,15 @@ public class RelayTest {
     check(Router.newPart("작업을 맡겼어요.\n끝나면 알려 드릴게요.", "작업을 맡겼어요.\n끝나면 알려 드릴게요.\n완료: 버그 2개 고쳤어요.").equals("완료: 버그 2개 고쳤어요."), "다시 거둔 글에서 새 줄만");
     check(Router.newPart("같은 답", "같은 답").isEmpty() && Router.newPart(null, "첫 답").equals("첫 답"), "새 줄 없으면 빈 글");
 
+    // /stop 중단 명령과 작업 종료 후 홈 복귀 조건
+    check(Router.isStopCommand("/stop") && Router.isStopCommand("/stop@dcast_bot") && Router.isStopCommand("/STOP")
+        && Router.isStopCommand("/중단") && Router.isStopCommand("/정지") && Router.isStopCommand("/abort")
+        && !Router.isStopCommand("stop") && !Router.isStopCommand("/status") && !Router.isStopCommand("/stopwatch") && !Router.isStopCommand(null),
+        "중단 명령 /stop 알아봄");
+    check(Router.shouldReturnHome(true, true, false, false) && Router.shouldReturnHome(true, false, false, true) && Router.shouldReturnHome(true, false, true, false)
+        && !Router.shouldReturnHome(false, true, true, true) && !Router.shouldReturnHome(true, false, false, false),
+        "응답 없음·오류나 정리 끝, 남은 작업 없을 때만 홈으로");
+
     if (fails > 0) { System.out.println(fails + " FAILED"); System.exit(1); }
     System.out.println("ALL OK");
   }

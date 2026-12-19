@@ -44,6 +44,10 @@ public class RelayService extends Service {
   /** 단톡방에 올리는 순서를 지키려고 한 줄로 보낸다 */
   final ExecutorService outbox = Executors.newSingleThreadExecutor();
   final AtomicInteger queued = new AtomicInteger();
+  /** 멈춤 세대. /stop 때마다 올라가고, 그 전에 줄 선 작업·답 기다리기가 스스로 빠져나온다 */
+  final AtomicInteger epoch = new AtomicInteger();
+  /** /stop으로 예약된 홈 복귀 — 활성 작업이 빠져나온 뒤 실행한다 */
+  private boolean homePending;
   final List<String> history = Collections.synchronizedList(new ArrayList<String>());
   /** 비서별로 이미 단톡방에 옮긴(또는 원래 있던) 화면 글자 — 나중에 온 답만 골라내려고 */
   final Map<String, Set<String>> seen = new HashMap<>();
@@ -64,6 +68,8 @@ public class RelayService extends Service {
     final List<String[]> results = new ArrayList<>();
     int pending;
     final Set<String> synthTried = new HashSet<>();
+    /** 정리 글이 단톡방에 올라갔거나 정리 담당이 없어 묶음이 완전히 끝났는지 */
+    boolean done;
     Round(String request) { this.request = request; }
   }
 
@@ -74,6 +80,8 @@ public class RelayService extends Service {
     final int hops;
     Round round;
     boolean synth, recorded;
+    /** 응답 없음(시간 초과)·오류로 끝났는지 → 남은 작업이 없으면 홈 화면으로 돌린다 */
+    boolean noReplyOrError;
     Task(Router.Agent a, String from, String text, int hops, String origin) {
       this.a = a; this.from = from; this.text = text; this.hops = hops; this.origin = origin;
     }
@@ -199,6 +207,12 @@ public class RelayService extends Service {
     String cmd = p[0].replaceAll("@.*", "");
     // 단톡방 카드 끝의 "더보기 /full_perplexity"를 누르면 오는 명령
     if (cmd.startsWith("/full_")) { sendFull(cmd.substring(6), chatId); return; }
+    // 즉시 중단: 대기·진행 작업을 비우고 답 기다리기를 빠져나와 홈 화면으로 (접근성 서비스는 유지)
+    if (Router.isStopCommand(text)) {
+      stopAll();
+      Telegram.send(cfg.hubToken(), chatId, "🛑 멈췄어요. 대기 중인 작업을 모두 비우고 휴대폰을 홈 화면으로 돌렸어요.");
+      return;
+    }
     if ((cmd.equals("/on") || cmd.equals("/off")) && p.length > 1) {
       Router.Agent a = router().find(p[1].replace("@", ""));
       if (a != null) { cfg.setAgent(a.id, "enabled", cmd.equals("/on")); }
@@ -226,32 +240,47 @@ public class RelayService extends Service {
   void checkAll(final boolean report) {
     final List<Router.Agent> list = new ArrayList<>();
     for (Router.Agent a : cfg.agents()) if (a.enabled) list.add(a);
-    queued.incrementAndGet();
+    final int gen;
+    synchronized (this) { gen = epoch.get(); queued.incrementAndGet(); }
     screen.submit(() -> {
-      queued.decrementAndGet();
+      synchronized (RelayService.this) {
+        if (stale(gen)) return;
+        if (queued.get() > 0) queued.decrementAndGet();
+        driving = "점검";
+        Driver drv = Driver.I;
+        if (drv != null) drv.beginOp();
+      }
       StringBuilder b = new StringBuilder("🔎 연결 점검\n");
+      boolean cancelled = false;
       try {
         for (Router.Agent a : list) {
+          if (stale(gen)) { cancelled = true; break; }
           driving = a.name + " 점검";
-          String h = checkOne(a);
+          String h = checkOne(a, gen);
+          if (stale(gen)) { cancelled = true; break; }
           stats.health(a.id, h);
           b.append(h.equals("정상") ? "✅ " : "⚠️ ").append(a.name).append(" — ").append(h).append("\n");
         }
       } catch (Throwable t) { Log.e(TAG, "check", t); b.append("점검 중 오류: ").append(t.getMessage()); }
-      finally { driving = ""; if (queued.get() == 0) rest(); }
+      finally { synchronized (RelayService.this) { driving = ""; } }
+      if (cancelled || stale(gen)) { maybeFinishHome(); return; }
+      if (queued.get() == 0) rest();
       Log.i(TAG, b.toString());
       if (report) post(null, b.toString().trim());
     });
   }
 
-  private String checkOne(Router.Agent a) {
-    for (int i = 0; i < 30 && Driver.I == null; i++) SystemClock.sleep(1000);
+  private String checkOne(Router.Agent a, int gen) {
+    for (int i = 0; i < 30 && Driver.I == null; i++) { if (stale(gen)) return "중단됨"; SystemClock.sleep(1000); }
+    if (stale(gen)) return "중단됨";
     Driver d = Driver.I;
     if (d == null) return "화면 조작 권한 꺼짐";
     if (getPackageManager().getLaunchIntentForPackage(a.launch) == null) return "앱이 설치되어 있지 않음";
     wake(d);
-    if (!d.open(a.launch, a.pkg, 8000)) return "앱을 열지 못함";
+    if (stale(gen)) return "중단됨";
+    if (!d.open(a.launch, a.pkg, 8000)) return stale(gen) ? "중단됨" : "앱을 열지 못함";
     SystemClock.sleep(1500);
+    if (stale(gen)) return "중단됨";
     if (d.onLoginScreen(a.pkg)) return "로그인 필요";
     if (!d.ensureChannel(a.pkg, cfg.tune(a.id, "channel"))) return "'" + cfg.tune(a.id, "channel") + "' 채널을 못 찾음";
     d.ensureOff(a.pkg, cfg.tune(a.id, "off"));
@@ -266,7 +295,7 @@ public class RelayService extends Service {
     s.append("기본 담당: ").append(cfg.lead()).append('\n');
     synchronized (pending) { if (!pending.isEmpty()) s.append("이어지는 답 살피는 중: ").append(pending.keySet()).append('\n'); }
     for (Router.Agent a : cfg.agents()) s.append(a.enabled ? "✅ " : "⛔ ").append(a.name).append(" — ").append(a.role).append('\n');
-    s.append("명령: /status, /stats, /check, /full 이름, /on 이름, /off 이름, /lead 이름");
+    s.append("명령: /status, /stats, /check, /full 이름, /on 이름, /off 이름, /lead 이름, /stop");
     return s.toString();
   }
 
@@ -300,19 +329,41 @@ public class RelayService extends Service {
 
   private void ask(final Task t, int tries) {
     final Router.Agent a = t.a;
-    final long job = addJob(a, t.from, t.text, t.hops, tries);
-    queued.incrementAndGet();
+    final int gen;
+    final long job;
+    synchronized (this) {
+      gen = epoch.get();
+      job = addJob(a, t.from, t.text, t.hops, tries);
+      queued.incrementAndGet();
+    }
     screen.submit(() -> {
-      queued.decrementAndGet();
-      driving = a.name;
-      try { doAsk(t); }
-      catch (Throwable e) { Log.e(TAG, "ask " + a.id, e); post(null, "⚠️ " + a.name + " 중계 오류: " + e.getMessage()); }
+      synchronized (RelayService.this) {
+        if (stale(gen)) return; // /stop으로 비운 작업
+        if (queued.get() > 0) queued.decrementAndGet();
+        driving = a.name;
+        Driver drv = Driver.I;
+        if (drv != null) drv.beginOp();
+      }
+      try { doAsk(t, gen); }
+      catch (Throwable e) {
+        Log.e(TAG, "ask " + a.id, e);
+        if (!stale(gen)) { t.noReplyOrError = true; post(null, "⚠️ " + a.name + " 중계 오류: " + e.getMessage()); }
+      }
       finally {
-        removeJob(job); driving = ""; if (queued.get() == 0) rest();
-        // 실패로 끝나도 묶음은 이어가야 한다(정리가 멈추지 않게)
-        if (t.round != null && !t.recorded) {
-          if (t.synth) { t.recorded = true; synthFallback(t.round, a); }
-          else roundDone(t, "");
+        removeJob(job);
+        synchronized (RelayService.this) { driving = ""; }
+        if (stale(gen)) {
+          maybeFinishHome(); // 중단으로 빠져나옴 → 남은 작업이 없으면 홈으로
+        } else {
+          // 실패로 끝나도 묶음은 이어가야 한다(정리가 멈추지 않게)
+          if (t.round != null && !t.recorded) {
+            if (t.synth) { t.recorded = true; synthFallback(t.round, a); }
+            else roundDone(t, "");
+          }
+          boolean idle = queued.get() == 0;
+          if (idle) rest();
+          // 응답 없음·오류로 끝났거나 정리(묶음)까지 끝나고 남은 작업이 없으면 휴대폰 조작권을 돌려준다
+          if (Router.shouldReturnHome(idle, t.noReplyOrError, t.synth, roundFinished(t.round))) returnHome();
         }
       }
     });
@@ -345,7 +396,11 @@ public class RelayService extends Service {
 
   private void synthesize(Round rd, boolean quiet) {
     Router.Agent s = pickSynth(rd);
-    if (s == null) { post(null, "⚠️ 결과를 정리할 비서가 없어요(리더·대체 담당이 꺼졌거나 한도). 각 비서의 요약은 위에 있어요."); return; }
+    if (s == null) {
+      post(null, "⚠️ 결과를 정리할 비서가 없어요(리더·대체 담당이 꺼졌거나 한도). 각 비서의 요약은 위에 있어요.");
+      synchronized (rd) { rd.done = true; }
+      return;
+    }
     rd.synthTried.add(s.id);
     if (!quiet) post(null, "🧩 넘긴 일의 결과가 모두 모였어요(" + rd.results.size() + "건). " + s.name + "이(가) 정리합니다.");
     Task t = new Task(s, "중계", router().synthPrompt(s, rd.request, rd.results, 10000), cfg.maxHops(), rd.request);
@@ -356,7 +411,11 @@ public class RelayService extends Service {
 
   private void synthFallback(Round rd, Router.Agent failed) {
     Router.Agent s = pickSynth(rd);
-    if (s == null) { post(null, "⚠️ " + failed.name + "이(가) 정리하지 못했어요. 각 비서의 요약은 위에 있어요."); return; }
+    if (s == null) {
+      post(null, "⚠️ " + failed.name + "이(가) 정리하지 못했어요. 각 비서의 요약은 위에 있어요.");
+      synchronized (rd) { rd.done = true; }
+      return;
+    }
     post(null, "↪️ " + failed.name + "이(가) 정리하지 못해 " + s.name + "이(가) 대신 정리합니다.");
     synthesize(rd, true);
   }
@@ -413,15 +472,18 @@ public class RelayService extends Service {
     post(null, "⚠️ " + msg);
   }
 
-  private void doAsk(Task t) {
+  private void doAsk(Task t, int gen) {
     Router.Agent a = t.a;
     stats.request(a.id);
-    Driver d = prepare(a);
-    if (d == null) { stats.failed(a.id, "앱 열기 실패"); return; }
-    if (d.onLoginScreen(a.pkg)) { fail(a, "로그인 필요", a.name + " 앱이 로그인 화면이에요. 휴대폰에서 로그인해 주세요. (/off " + a.id + " 로 잠시 끌 수 있어요)"); return; }
+    Driver d = prepare(a, gen);
+    if (stale(gen)) return;
+    if (d == null) { t.noReplyOrError = true; stats.failed(a.id, "앱 열기 실패"); return; }
+    if (d.onLoginScreen(a.pkg)) { t.noReplyOrError = true; fail(a, "로그인 필요", a.name + " 앱이 로그인 화면이에요. 휴대폰에서 로그인해 주세요. (/off " + a.id + " 로 잠시 끌 수 있어요)"); return; }
     d.ensureOff(a.pkg, cfg.tune(a.id, "off"));
+    if (stale(gen)) return;
     AccessibilityNodeInfo in = d.findInput(a.pkg);
-    if (in == null) { fail(a, "입력창 없음", a.name + " 앱에서 입력창을 못 찾았어요. 로그인·첫 화면 안내가 끝났는지 확인해 주세요."); return; }
+    if (stale(gen)) return;
+    if (in == null) { t.noReplyOrError = true; fail(a, "입력창 없음", a.name + " 앱에서 입력창을 못 찾았어요. 로그인·첫 화면 안내가 끝났는지 확인해 주세요."); return; }
 
     List<String> before;
     synchronized (history) { before = new ArrayList<>(history); }
@@ -440,9 +502,11 @@ public class RelayService extends Service {
     String prompt = t.synth ? t.text : router().prompt(a, t.from, req, before.subList(0, Math.max(0, before.size() - 1)),
         longCtx ? 10000 : 1200, longCtx ? 3000 : 400);
     List<String> base = d.screenTexts(a.pkg);
-    if (!d.type(in, prompt)) { fail(a, "입력 실패", a.name + " 입력창에 글을 넣지 못했어요."); return; }
+    if (stale(gen)) return;
+    if (!d.type(in, prompt)) { t.noReplyOrError = true; fail(a, "입력 실패", a.name + " 입력창에 글을 넣지 못했어요."); return; }
     JSONObject ac = cfg.agentCfg(a.id);
-    if (!d.send(a.pkg, in, ac.optString("send", ""))) { fail(a, "보내기 실패", a.name + " 보내기 버튼을 못 찾았어요."); return; }
+    if (stale(gen)) return; // 입력하다 중단되면 보내지 않는다
+    if (!d.send(a.pkg, in, ac.optString("send", ""))) { t.noReplyOrError = true; fail(a, "보내기 실패", a.name + " 보내기 버튼을 못 찾았어요."); return; }
     Log.i(TAG, "sent to " + a.id);
     stats.sent(a.id, prompt);
     synchronized (lastSent) { lastSent.put(a.id, prompt); }
@@ -450,13 +514,15 @@ public class RelayService extends Service {
 
     String ign = cfg.tune(a.id, "ignore");
     ReplyCollector rc = new ReplyCollector(base, prompt, ign.isEmpty() ? null : Pattern.compile(ign));
-    Result r = waitReply(d, a, rc, cfg.timeoutSec() * 1000L);
+    Result r = waitReply(d, a, rc, cfg.timeoutSec() * 1000L, gen);
+    if (r.cancelled || stale(gen)) return;
     if (r.text.isEmpty() && !r.done) stats.failed(a.id, "답 없음(시간 초과)");
     else stats.replied(a.id, r.text, SystemClock.uptimeMillis() - t0 - (r.done ? cfg.stableSec() * 1000L : 0), r.done);
+    if (r.text.isEmpty()) t.noReplyOrError = true; // 응답 없음(시간 초과 포함)
     finish(t, r.text, r.done, false);
   }
 
-  static final class Result { String text; boolean done, approvalPosted; }
+  static final class Result { String text; boolean done, approvalPosted, cancelled; }
 
   private static final Pattern APPROVAL = Pattern.compile("(세션을 시작할까요\\?|권한 요청: Claude에게 보내는 메시지)");
 
@@ -466,8 +532,8 @@ public class RelayService extends Service {
     return false;
   }
 
-  /** 답이 멈출 때까지(글자 변화 없음 + 멈춤 버튼 없음) 지켜본다. */
-  Result waitReply(Driver d, Router.Agent a, ReplyCollector rc, long giveUpIfEmptyMs) {
+  /** 답이 멈출 때까지(글자 변화 없음 + 멈춤 버튼 없음) 지켜본다. /stop(epoch 변화)이면 바로 빠져나온다. */
+  Result waitReply(Driver d, Router.Agent a, ReplyCollector rc, long giveUpIfEmptyMs, int gen) {
     long start = SystemClock.uptimeMillis(), lastChange = start, lastTyping = 0;
     long timeout = cfg.timeoutSec() * 1000L, stable = cfg.stableSec() * 1000L;
     String prev = "";
@@ -475,8 +541,10 @@ public class RelayService extends Service {
     Set<String> viewed = new HashSet<>(d.screenTexts(a.pkg));
     Result r = new Result();
     while (SystemClock.uptimeMillis() - start < timeout) {
-      SystemClock.sleep(1000);
+      if (!sleepUnlessStopped(gen, 1000)) { r.cancelled = true; break; }
+      if (stale(gen)) { r.cancelled = true; break; }
       if (!a.pkg.equals(d.foreground())) d.open(a.launch, a.pkg, 5000); // 다른 창이 끼어들면 되돌림
+      if (stale(gen)) { r.cancelled = true; break; } // 되돌리던 중 멈춤 → 더 이상 화면을 건드리지 않는다
       scr = d.screenTexts(a.pkg);
       if (d.dismissRate(a.pkg)) scr = d.screenTexts(a.pkg);
       if (!r.approvalPosted && needsApproval(scr)) {
@@ -496,6 +564,7 @@ public class RelayService extends Service {
       if (!rc.isEmpty() && now - lastChange >= stable && !d.busy(a.pkg)) { r.done = true; break; }
       if (rc.isEmpty() && now - start > giveUpIfEmptyMs) break;
     }
+    if (r.cancelled) { r.text = ""; return r; }
     rc.dropVanished(scr);
     r.text = rc.text();
     synchronized (seen) {
@@ -536,6 +605,15 @@ public class RelayService extends Service {
     } else if (!done) {
       post(a, "…작업 중이에요. 답이 오면 올릴게요.");
     }
+    if (t.synth) {
+      // 최종 정리 글이 단톡방에 올라갔다 → 여기서 끝낸다.
+      // 정리 글 속 '@이름'으로 다시 앱을 조작하지 않고, 늦은 답을 거두려 앱을 다시 열지도 않는다(휴대폰 조작권 반환).
+      t.recorded = true;
+      synchronized (pending) { pending.remove(a.id); }
+      if (t.round != null) synchronized (t.round) { t.round.done = true; }
+      Log.i(TAG, "round summary posted: " + a.id);
+      return;
+    }
     // 답이 '끝나면 알려 드릴게요'처럼 나중 결과를 약속하면(예: Duet이 PC 세션에 맡김) 30분 동안 계속 거둔다
     // 일을 나눠 준 답('결과가 오면 정리할게요')은 D-Cast가 묶음 정리로 처리하므로 약속으로 보지 않는다
     boolean later = !done || (Router.promisesFollowUp(reply) && router().handoffs(a, reply).isEmpty());
@@ -544,7 +622,6 @@ public class RelayService extends Service {
       long watch = later ? 30 : cfg.tuneInt(a.id, "watchMin", a.id.equals("duet") ? 30 : 3);
       if (watch > 0) pending.put(a.id, System.currentTimeMillis() + watch * 60_000L); else pending.remove(a.id);
     }
-    if (t.synth) { t.recorded = true; return; }
     List<Router.Handoff> hs = reply.isEmpty() ? Collections.<Router.Handoff>emptyList() : router().handoffs(a, reply);
     if (!hs.isEmpty() && t.hops >= cfg.maxHops()) { Log.i(TAG, "넘기기 한도 도달"); hs = Collections.emptyList(); }
     if (!hs.isEmpty()) {
@@ -573,8 +650,9 @@ public class RelayService extends Service {
   void onAgentNotification(String pkg) {
     for (final Router.Agent a : cfg.agents()) {
       if (!a.pkg.equals(pkg) || !a.enabled || a.name.equals(driving)) continue;
-      // Gemini처럼 구글 앱 화면을 빌려 쓰는 비서는 그 앱의 다른 알림(뉴스 등)이 많다 → 답 기다리는 중일 때만
-      if (!a.pkg.equals(a.launch)) { synchronized (pending) { if (!pending.containsKey(a.id)) continue; } }
+      // 답을 기다리는(이어지는 답을 살피는) 중일 때만 그 앱을 연다.
+      // /stop 직후나 정리(요약) 완료 뒤처럼 기다리지 않을 때는 알림이 와도 앱을 다시 열지 않는다(Gemini를 빌려 쓰는 비서의 다른 알림도 여기서 걸림).
+      synchronized (pending) { if (!pending.containsKey(a.id)) continue; }
       long now = System.currentTimeMillis();
       synchronized (lastNotif) {
         Long last = lastNotif.get(a.id);
@@ -598,46 +676,126 @@ public class RelayService extends Service {
     for (Router.Agent a : due) harvest(a, true);
   }
 
-  /** onlyIfPending: 줄 서 있는 동안 답이 이미 끝났으면(대기 해제) 건너뛴다. */
+  /** onlyIfPending: 타이머로 점검할 때는 줄 서 있는 동안 답이 이미 끝났으면(대기 해제) 건너뛴다. */
   void harvest(final Router.Agent a, final boolean onlyIfPending) {
-    queued.incrementAndGet();
+    final int gen;
+    synchronized (this) { gen = epoch.get(); queued.incrementAndGet(); }
     screen.submit(() -> {
-      queued.decrementAndGet();
-      synchronized (pending) { if (onlyIfPending && !pending.containsKey(a.id)) return; }
-      driving = a.name;
+      synchronized (RelayService.this) {
+        if (stale(gen)) return;
+        if (queued.get() > 0) queued.decrementAndGet();
+        synchronized (pending) { if (!pending.containsKey(a.id)) return; } // 기다리지 않을 때(또는 /stop으로 비었을 때)는 열지 않는다
+        driving = a.name;
+        Driver drv = Driver.I;
+        if (drv != null) drv.beginOp();
+      }
+      boolean empty = true;
       try {
-        Driver d = prepare(a);
-        if (d == null) return;
+        Driver d = prepare(a, gen);
+        if (d == null || stale(gen)) return;
         d.scrollToBottom(a.pkg);
+        if (stale(gen)) return;
         List<String> base;
         synchronized (seen) { base = new ArrayList<>(seen.containsKey(a.id) ? seen.get(a.id) : new HashSet<String>()); }
         String sentBefore;
         synchronized (lastSent) { sentBefore = lastSent.containsKey(a.id) ? lastSent.get(a.id) : ""; }
         String ign = cfg.tune(a.id, "ignore");
         ReplyCollector rc = new ReplyCollector(base, sentBefore, ign.isEmpty() ? null : Pattern.compile(ign));
-        Result r = waitReply(d, a, rc, 20_000L);
-        if (!r.text.isEmpty()) stats.harvested(a.id, r.text);
+        Result r = waitReply(d, a, rc, 20_000L, gen);
+        if (r.cancelled || stale(gen)) return;
+        if (!r.text.isEmpty()) { empty = false; stats.harvested(a.id, r.text); }
         if (!r.text.isEmpty() || r.done) finish(a, r.text, r.done, 0, true);
       } catch (Throwable t) {
-        Log.e(TAG, "harvest " + a.id, t);
-      } finally { driving = ""; if (queued.get() == 0) rest(); }
+        if (!stale(gen)) Log.e(TAG, "harvest " + a.id, t);
+      } finally {
+        synchronized (RelayService.this) { driving = ""; }
+        if (stale(gen)) {
+          maybeFinishHome();
+        } else if (queued.get() == 0) {
+          rest();
+          if (empty) returnHome(); // 거둘 답이 없었거나 오류 → 남은 작업도 없으니 홈으로
+        }
+      }
     });
   }
 
   // ---------- 공통 ----------
 
+  /** 이 세대는 /stop으로 취소되었는지 */
+  boolean stale(int gen) { return gen != epoch.get(); }
+
+  /** ms 동안 자되 /stop 세대가 바뀌면 바로 false로 깬다 */
+  private boolean sleepUnlessStopped(int gen, long ms) {
+    long end = SystemClock.uptimeMillis() + ms;
+    while (SystemClock.uptimeMillis() < end) {
+      if (stale(gen)) return false;
+      SystemClock.sleep(Math.min(100, Math.max(1, end - SystemClock.uptimeMillis())));
+    }
+    return !stale(gen);
+  }
+
+  private static boolean roundFinished(Round rd) {
+    if (rd == null) return false;
+    synchronized (rd) { return rd.done; }
+  }
+
+  /** /stop: 돌거나 줄 선 모든 작업을 취소하고, 늦은 답 거두기·저장된 작업도 비운 뒤 홈 화면으로 돌린다.
+   *  접근성 서비스는 끄지 않는다(disableSelf를 하면 /on·다음 명령을 쓰려면 설정에서 다시 켜야 한다). */
+  void stopAll() {
+    synchronized (this) {
+      epoch.incrementAndGet();
+      queued.set(0);
+      homePending = true;
+    }
+    synchronized (pending) { pending.clear(); }
+    synchronized (lastNotif) { lastNotif.clear(); }
+    synchronized (jobSeq) { cfg.put("jobs", new JSONArray()); }
+    Driver drv = Driver.I;
+    if (drv != null) drv.abortOp(); // 앱 열기·채널 이동·입력창 찾기 같은 대기 동작도 바로 빠져나온다
+    Log.i(TAG, "stop all");
+    // 활성 작업이 없으면 바로 홈으로. 있으면 그 작업이 epoch를 보고 빠져나온 뒤 finally에서 홈으로 보낸다.
+    maybeFinishHome();
+  }
+
+  /** /stop으로 예약된 홈 복귀를 활성 작업이 모두 빠진 뒤 실행한다 */
+  private void maybeFinishHome() {
+    synchronized (this) {
+      if (!homePending || !driving.isEmpty()) return;
+      homePending = false;
+    }
+    returnHome();
+  }
+
+  /** 휴대폰 조작권 반환: 화면 켜짐 유지 해제 후 홈 화면으로 (접근성은 유지) */
+  private void returnHome() {
+    synchronized (this) { homePending = false; }
+    Driver d = Driver.I;
+    if (d == null) return;
+    d.keepScreenOn(false);
+    d.goHome();
+  }
+
   /** 화면 켜고 잠금 풀고 앱 열기 */
-  private Driver prepare(Router.Agent a) {
+  private Driver prepare(Router.Agent a, int gen) {
     // 재시작 직후엔 접근성 연결이 몇 초 늦게 붙는다
-    for (int i = 0; i < 30 && Driver.I == null; i++) SystemClock.sleep(1000);
+    for (int i = 0; i < 30 && Driver.I == null; i++) {
+      if (stale(gen)) return null;
+      SystemClock.sleep(1000);
+    }
+    if (stale(gen)) return null;
     Driver d = Driver.I;
     if (d == null) { post(null, "⚠️ 화면 조작 권한(접근성)이 꺼져 있어요."); return null; }
     d.skip = cfg.tune(a.id, "skip").trim().isEmpty() ? new String[0] : cfg.tune(a.id, "skip").split("\\s*,\\s*");
     wake(d);
-    if (!d.open(a.launch, a.pkg, 8000)) { post(null, "⚠️ " + a.name + " 앱을 열지 못했어요."); return null; }
+    if (stale(gen)) return null;
+    if (!d.open(a.launch, a.pkg, 8000)) { if (!stale(gen)) post(null, "⚠️ " + a.name + " 앱을 열지 못했어요."); return null; }
+    if (stale(gen)) return null;
     String ch = cfg.tune(a.id, "channel");
-    if (!d.ensureChannel(a.pkg, ch)) { post(null, "⚠️ " + a.name + " 앱에서 '" + ch + "' 채널로 들어가지 못해 보내지 않았어요. 채널 이름을 확인해 주세요."); return null; }
-    return d;
+    if (!d.ensureChannel(a.pkg, ch)) {
+      if (!stale(gen)) post(null, "⚠️ " + a.name + " 앱에서 '" + ch + "' 채널로 들어가지 못해 보내지 않았어요. 채널 이름을 확인해 주세요.");
+      return null;
+    }
+    return stale(gen) ? null : d;
   }
 
   /** 화면 켜기·밀어서 잠금 풀기는 WakeActivity가, 작업 중 꺼지지 않게는 Driver 오버레이가 맡는다.

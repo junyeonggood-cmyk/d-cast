@@ -106,6 +106,26 @@ public final class Router {
 
   public static boolean promisesFollowUp(String reply) { return reply != null && PROMISE.matcher(reply).find(); }
 
+  /** 텔레그램 /stop(봇 이름이 붙은 /stop@봇 포함, /abort·/중단·/정지)인지 */
+  public static boolean isStopCommand(String text) {
+    if (text == null) return false;
+    String t = text.trim();
+    if (!t.startsWith("/")) return false;
+    t = t.substring(1);
+    int sp = t.indexOf(' ');
+    if (sp >= 0) t = t.substring(0, sp);
+    int at = t.indexOf('@');
+    if (at >= 0) t = t.substring(0, at);
+    String c = t.toLowerCase(Locale.ROOT);
+    return c.equals("stop") || c.equals("abort") || c.equals("중단") || c.equals("정지");
+  }
+
+  /** 작업이 끝난 뒤 휴대폰을 홈 화면으로 돌려야 하는지:
+   *  남은 작업이 없고, 응답 없음·오류로 끝났거나 정리(묶음)까지 끝났을 때. */
+  public static boolean shouldReturnHome(boolean idle, boolean failedOrEmpty, boolean synth, boolean roundFinished) {
+    return idle && (failedOrEmpty || synth || roundFinished);
+  }
+
   private static final Pattern SUMMARY_REQ = Pattern.compile("(정리|요약|종합|취합|모아|구조화|한눈에|결론 ?내)");
 
   /** 사용자가 정리·요약을 부탁했는지 → 최근 대화를 길게(전문) 붙인다 */

@@ -76,6 +76,11 @@ public class Driver extends AccessibilityService {
   /** 지금 다루는 비서 앱에서 읽지 않을 구역의 리소스 ID 끝부분(설정 skip). 화면 작업은 한 줄로 돌므로 하나만 둔다. */
   volatile String[] skip = new String[0];
 
+  /** /stop 신호. 앱 열기·채널 이동·입력창 찾기 같은 대기·반복 동작이 바로 빠져나오게 한다. */
+  private volatile boolean abort;
+  void beginOp() { abort = false; }
+  void abortOp() { abort = true; }
+
   /** skip 구역은 아래 노드까지 통째로 뺀다 */
   private void walkSkip(AccessibilityNodeInfo n, List<AccessibilityNodeInfo> out) {
     if (n == null) return;
@@ -191,6 +196,7 @@ public class Driver extends AccessibilityService {
    *  (ChatGPT·Perplexity는 자리를 눌러야 실제 입력창이 생긴다) */
   AccessibilityNodeInfo findInput(String pkg) {
     for (int k = 0; k < 4; k++) {
+      if (abort) return null;
       AccessibilityNodeInfo in = input(pkg);
       if (in != null) return in;
       AccessibilityNodeInfo r = root(pkg);
@@ -236,6 +242,7 @@ public class Driver extends AccessibilityService {
     if (name == null || name.isEmpty()) return true;
     String want = name.trim().toLowerCase();
     for (int tries = 0; tries < 10; tries++) {
+      if (abort) return false;
       List<AccessibilityNodeInfo> ns = nodesAll(pkg);
       if (ns.size() < 30) { nudge(); SystemClock.sleep(1500); continue; } // 앱 창이 아직 안 붙었거나, Duet이 채널 이동 뒤 빈 화면 정보를 줌 → 살짝 밀어 깨운다
       AccessibilityNodeInfo menu = null;
@@ -309,6 +316,19 @@ public class Driver extends AccessibilityService {
 
   // ---------- 동작 ----------
 
+  /** 휴대폰 조작권을 사용자에게 돌려준다: 지금 어떤 앱 화면이든 홈 화면으로.
+   *  접근성 서비스는 끄지 않는다(disableSelf를 하면 /on·다음 명령을 쓰려면 설정에서 다시 켜야 한다). */
+  boolean goHome() {
+    try {
+      boolean ok = performGlobalAction(GLOBAL_ACTION_HOME);
+      Log.i(TAG, "goHome " + ok);
+      return ok;
+    } catch (Throwable t) {
+      Log.w(TAG, "goHome: " + t);
+      return false;
+    }
+  }
+
   /** 앱을 앞으로. 기존 대화 화면을 유지하도록 새 작업을 만들지 않는다.
    *  launch: 실행할 앱, pkg: 실제로 화면에 뜨는 앱(Gemini는 구글 앱 안에서 뜬다) */
   boolean open(String launch, String pkg, long timeoutMs) {
@@ -316,17 +336,20 @@ public class Driver extends AccessibilityService {
     if (i == null) { Log.w(TAG, "no launcher: " + launch); return false; }
     i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
     for (int attempt = 0; attempt < 2; attempt++) {
+      if (abort) return false;
       startActivity(i);
       long end = SystemClock.uptimeMillis() + timeoutMs;
       while (SystemClock.uptimeMillis() < end) {
+        if (abort) return false;
         if (pkg.equals(foreground())) return true;
         SystemClock.sleep(300);
       }
       // 시스템 팝업(통신사 경고 등)이 가리면 닫고 한 번 더
+      if (abort) return false;
       performGlobalAction(GLOBAL_ACTION_BACK);
       SystemClock.sleep(500);
     }
-    return pkg.equals(foreground());
+    return !abort && pkg.equals(foreground());
   }
 
   boolean type(AccessibilityNodeInfo in, String text) {
